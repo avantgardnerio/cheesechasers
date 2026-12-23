@@ -321,8 +321,8 @@ function updateRunner(r, input) {
   let push = 0, braking = false;
 
   if (r.state === 'run' && !finished) {
-    if (input.run) push = PUSH;
-    if (input.brake) { braking = true; if (alongSpeed(r) > 0.2) push = -BRAKE; }
+    if (input.run) push = PUSH * input.run;
+    if (input.brake) { braking = input.brake; if (alongSpeed(r) > 0.2) push = -BRAKE * input.brake; }
     if (input.jump && r.grounded) {
       const s = slopeAt(r.x), l = Math.hypot(1, s);
       r.vx += s / l * JUMP; r.vy -= JUMP / l;
@@ -344,7 +344,7 @@ function updateRunner(r, input) {
         let calm = true;
         if (v > VMAX) { r.lean += (v - VMAX) * 0.05; calm = false; }
         if (v < VMIN && slopeAt(r.x) > 0.2) { r.lean -= (VMIN - v) * 0.01; calm = false; }
-        if (braking) { r.lean -= 0.012 * Math.max(0.15, 1 - v / VMAX); calm = false; }
+        if (braking) { r.lean -= 0.012 * braking * Math.max(0.15, 1 - v / VMAX); calm = false; }
         if (impact > 3.2) r.lean += (impact - 3.2) * 0.3;
         if (calm) r.lean *= 0.96;
         if (v > 2.5 && Math.random() < 0.25) puff(r.x - 2, r.y, 1, '#b59a6a', 0.6, 0.05);
@@ -456,11 +456,42 @@ addEventListener('keydown', e => {
 addEventListener('keyup', e => { keys[e.code] = false; });
 addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
 
-// Touch: left third brakes, right third runs, middle jumps.
+// Tilt: hold the phone landscape and roll it right to run, left to dig in.
+// The gravity vector comes from beta/gamma so it's the same on iOS and Android
+// and stays continuous however upright the phone is held.
+const IS_TOUCH = 'ontouchstart' in window;
+const TILT_DEAD = 0.12, TILT_FULL = 0.45;   // sin of roughly 7° and 27°
+const tilt = { active: false, x: 0, asked: false };
+addEventListener('deviceorientation', e => {
+  if (e.beta == null || e.gamma == null) return;
+  const b = e.beta * Math.PI / 180, g = e.gamma * Math.PI / 180;
+  const ux = -Math.cos(b) * Math.sin(g), uy = Math.sin(b);   // "up" in device coords
+  const a = ((screen.orientation ? screen.orientation.angle : window.orientation) || 0) * Math.PI / 180;
+  tilt.x = -(ux * Math.cos(a) - uy * Math.sin(a));            // + when the screen's right edge dips
+  tilt.active = true;
+});
+function tiltAmount(sign) {
+  return tilt.active ? clamp((tilt.x * sign - TILT_DEAD) / (TILT_FULL - TILT_DEAD), 0, 1) : 0;
+}
+// iOS only hands out orientation after a user gesture; also grab fullscreen + landscape where allowed.
+function onFirstGesture() {
+  if (tilt.asked) return;
+  tilt.asked = true;
+  if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
+    DeviceOrientationEvent.requestPermission().catch(() => {});
+  }
+  const el = document.documentElement;
+  if (el.requestFullscreen) {
+    el.requestFullscreen().then(() => screen.orientation && screen.orientation.lock('landscape')).catch(() => {});
+  }
+}
+
+// Touch: with tilt, tap anywhere to jump. Without it, left third brakes, right third runs, middle jumps.
 function readTouches(e) {
   e.preventDefault();
   const rect = canvas.getBoundingClientRect();
   touch.run = touch.brake = false;
+  if (tilt.active) return;
   for (const t of e.touches) {
     const f = (t.clientX - rect.left) / rect.width;
     if (f < 1 / 3) touch.brake = true;
@@ -471,20 +502,21 @@ canvas.addEventListener('touchstart', e => {
   const rect = canvas.getBoundingClientRect();
   for (const t of e.changedTouches) {
     const f = (t.clientX - rect.left) / rect.width;
-    if (f >= 1 / 3 && f <= 2 / 3) jumpQueued = true;
+    if (tilt.active || (f >= 1 / 3 && f <= 2 / 3)) jumpQueued = true;
   }
   startQueued = true;
   readTouches(e);
 }, { passive: false });
 canvas.addEventListener('touchmove', readTouches, { passive: false });
-canvas.addEventListener('touchend', readTouches, { passive: false });
+canvas.addEventListener('touchend', e => { onFirstGesture(); readTouches(e); }, { passive: false });
 canvas.addEventListener('touchcancel', readTouches, { passive: false });
 canvas.addEventListener('mousedown', () => { startQueued = true; });
 
+// run/brake are 0..1 so tilt can be analog; keys and touch zones are all-or-nothing.
 function playerInput() {
   return {
-    run: keys.ArrowRight || keys.KeyD || touch.run,
-    brake: keys.ArrowLeft || keys.KeyA || touch.brake,
+    run: Math.max(+!!(keys.ArrowRight || keys.KeyD || touch.run), tiltAmount(1)),
+    brake: Math.max(+!!(keys.ArrowLeft || keys.KeyA || touch.brake), tiltAmount(-1)),
     jump: jumpQueued,
   };
 }
@@ -768,8 +800,13 @@ function drawOverlay() {
     panel(28, 124);
     drawText('CHEESE CHASERS', 160, 38, '#ffd23f', 3, 'center', '#7a4a10');
     drawText('THE CHEESE IS LOOSE. CHASE IT DOWN THE HILL!', 160, 64, '#fff', 1, 'center');
-    drawText('RIGHT: RUN HARDER   LEFT: DIG IN HEELS', 160, 80, '#9de', 1, 'center');
-    drawText('UP / SPACE: JUMP', 160, 88, '#9de', 1, 'center');
+    if (IS_TOUCH) {
+      drawText('TILT RIGHT: RUN HARDER   TILT LEFT: DIG IN', 160, 80, '#9de', 1, 'center');
+      drawText('TAP: JUMP', 160, 88, '#9de', 1, 'center');
+    } else {
+      drawText('RIGHT: RUN HARDER   LEFT: DIG IN HEELS', 160, 80, '#9de', 1, 'center');
+      drawText('UP / SPACE: JUMP', 160, 88, '#9de', 1, 'center');
+    }
     drawText('TOO FAST = FACEPLANT   TOO SLOW = BACKFLOP', 160, 100, '#ff9a7a', 1, 'center');
     drawText('IF A RIVAL CATCHES IT, YOU LOSE.', 160, 108, '#fff', 1, 'center');
     drawText('REACH THE BOTTOM WITH IT TO WIN.', 160, 116, '#fff', 1, 'center');
@@ -819,8 +856,9 @@ function draw() {
 reset();
 let last = performance.now(), acc = 0;
 const STEP = 1000 / 60;
+const portrait = matchMedia('(orientation: portrait) and (pointer: coarse)');   // matches the rotate prompt
 function frame(now) {
-  acc += Math.min(100, now - last);
+  acc += portrait.matches ? 0 : Math.min(100, now - last);
   last = now;
   while (acc >= STEP) { update(); acc -= STEP; }
   draw();
